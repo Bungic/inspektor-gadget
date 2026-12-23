@@ -16,6 +16,7 @@ package otelmetrics
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -377,6 +378,106 @@ func TestSnapshotMetricsConfiguredProvider(t *testing.T) {
 		"operator.otel-metrics.otel-metrics-name":     "snapshot:snapshot",
 		"operator.otel-metrics.otel-metrics-exporter": "manual",
 	}))
+}
+
+type mockExporter struct {
+	exported []metricdata.ResourceMetrics
+}
+
+func (m *mockExporter) Temporality(kind sdkmetric.InstrumentKind) metricdata.Temporality {
+	return sdkmetric.DefaultTemporalitySelector(kind)
+}
+
+func (m *mockExporter) Aggregation(kind sdkmetric.InstrumentKind) sdkmetric.Aggregation {
+	return sdkmetric.DefaultAggregationSelector(kind)
+}
+
+func (m *mockExporter) Export(_ context.Context, rm *metricdata.ResourceMetrics) error {
+	md := metricdata.ResourceMetrics{}
+	for _, sm := range rm.ScopeMetrics {
+		sm.Metrics = slices.Clone(sm.Metrics)
+		md.ScopeMetrics = append(md.ScopeMetrics, sm)
+	}
+	m.exported = append(m.exported, md)
+	return nil
+}
+
+func (m *mockExporter) ForceFlush(context.Context) error { return nil }
+func (m *mockExporter) Shutdown(context.Context) error   { return nil }
+
+func TestConfiguredProviderFlushedOnClose(t *testing.T) {
+	// The interval is much longer than the gadget runs
+	exporter := &mockExporter{}
+	provider := sdkmetric.NewMeterProvider(sdkmetric.WithReader(
+		sdkmetric.NewPeriodicReader(exporter, sdkmetric.WithInterval(time.Hour)),
+	))
+	t.Cleanup(func() {
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+
+	o := &otelMetricsOperator{skipListen: true}
+	globalParams := apihelpers.ToParamDescs(o.GlobalParams()).ToParams()
+	require.NoError(t, o.Init(globalParams))
+	o.providers["periodic"] = provider
+
+	var ds datasource.DataSource
+	var ctr, gauge datasource.FieldAccessor
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+
+	prepare := func(gadgetCtx operators.GadgetContext) error {
+		var err error
+		ds, err = gadgetCtx.RegisterDataSource(datasource.TypeArray, "metrics")
+		require.NoError(t, err)
+		ds.AddAnnotation(AnnotationMetricsCollect, "true")
+		ds.AddAnnotation(AnnotationMetricsSnapshot, "true")
+		ds.AddAnnotation(AnnotationMetricsSnapshotTimeout, time.Hour.String())
+		ctr, err = ds.AddField("ctr", api.Kind_Uint32, datasource.WithAnnotations(map[string]string{
+			AnnotationMetricsType: MetricTypeCounter,
+		}))
+		require.NoError(t, err)
+		gauge, err = ds.AddField("gauge", api.Kind_Uint32, datasource.WithAnnotations(map[string]string{
+			AnnotationMetricsType: MetricTypeGauge,
+		}))
+		return err
+	}
+	produce := func(operators.GadgetContext) error {
+		packet, err := ds.NewPacketArray()
+		require.NoError(t, err)
+		data := packet.New()
+		require.NoError(t, ctr.PutUint32(data, 3))
+		require.NoError(t, gauge.PutUint32(data, 7))
+		packet.Append(data)
+		require.NoError(t, ds.EmitAndRelease(packet))
+		cancel()
+		return nil
+	}
+
+	producer := simple.New("producer",
+		simple.WithPriority(Priority-1),
+		simple.OnInit(prepare),
+		simple.OnStart(produce),
+	)
+	gadgetCtx := gadgetcontext.New(ctx, "", gadgetcontext.WithDataOperators(o, producer))
+
+	require.NoError(t, gadgetCtx.Run(api.ParamValues{
+		"operator.otel-metrics.otel-metrics-name":     "metrics:metrics",
+		"operator.otel-metrics.otel-metrics-exporter": "periodic",
+	}))
+
+	require.Len(t, exporter.exported, 1)
+	require.Len(t, exporter.exported[0].ScopeMetrics, 1)
+	exported := map[string]int64{}
+	for _, m := range exporter.exported[0].ScopeMetrics[0].Metrics {
+		switch data := m.Data.(type) {
+		case metricdata.Sum[int64]:
+			exported[m.Name] = data.DataPoints[0].Value
+		case metricdata.Gauge[int64]:
+			exported[m.Name] = data.DataPoints[0].Value
+		}
+	}
+	assert.Equal(t, map[string]int64{"ctr": 3, "gauge": 7}, exported)
 }
 
 func TestSnapshotTimeout(t *testing.T) {

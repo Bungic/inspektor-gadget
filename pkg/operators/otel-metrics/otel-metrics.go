@@ -87,6 +87,9 @@ const (
 
 	MinPrintInterval = time.Millisecond * 25
 
+	// flushTimeout limits how long stopping a gadget can wait for the exporter
+	flushTimeout = 5 * time.Second
+
 	TagGroupOtelMetrics = "group:OpenTelemetry Metrics"
 )
 
@@ -126,7 +129,7 @@ type otelMetricsOperator struct {
 	exporter      *otelprometheus.Exporter
 	meterProvider metric.MeterProvider
 
-	providers map[string]metric.MeterProvider
+	providers map[string]*sdkmetric.MeterProvider
 
 	// metricsPrefix is prepended to the name of every metric a gadget exports
 	metricsPrefix string
@@ -142,7 +145,7 @@ func (m *otelMetricsOperator) Name() string {
 
 func (m *otelMetricsOperator) Init(globalParams *params.Params) error {
 	// Initialize provider map
-	m.providers = map[string]metric.MeterProvider{}
+	m.providers = map[string]*sdkmetric.MeterProvider{}
 
 	m.metricsPrefix = globalParams.Get(ParamOtelMetricsPrefix).AsString()
 	if m.metricsPrefix != "" && !metricsPrefixRegex.MatchString(m.metricsPrefix) {
@@ -372,7 +375,7 @@ type otelMetricsOperatorInstance struct {
 	outputDS      datasource.DataSource
 	outputField   datasource.FieldAccessor
 	printInterval time.Duration
-	provider      metric.MeterProvider
+	provider      *sdkmetric.MeterProvider
 	done          chan struct{}
 	wg            sync.WaitGroup
 }
@@ -1168,11 +1171,36 @@ func (m *otelMetricsOperatorInstance) Stop(gadgetCtx operators.GadgetContext) er
 	return nil
 }
 
+// flushProvider exports what was collected since the last periodic export. The
+// configured provider outlives the gadget, but the process could exit before its
+// next export.
+func (m *otelMetricsOperatorInstance) flushProvider(ctx context.Context) error {
+	if m.provider == nil {
+		return nil
+	}
+	for _, collector := range m.collectors {
+		// The meter is only set once the gadget was started
+		if !collector.useGlobalProvider || collector.meter == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(ctx, flushTimeout)
+		defer cancel()
+		if err := m.provider.ForceFlush(ctx); err != nil {
+			return fmt.Errorf("flushing metrics provider: %w", err)
+		}
+		return nil
+	}
+	return nil
+}
+
 func (m *otelMetricsOperatorInstance) Close(gadgetCtx operators.GadgetContext) error {
 	gadgetCtx.Logger().Debug("shutting down metrics")
 	close(m.done)
 	ctx := context.Background()
 	var errs []error
+	if err := m.flushProvider(ctx); err != nil {
+		errs = append(errs, err)
+	}
 	for _, collector := range m.collectors {
 		if collector.registration != nil {
 			if err := collector.registration.Unregister(); err != nil {

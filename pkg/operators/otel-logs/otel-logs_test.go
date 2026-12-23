@@ -17,6 +17,7 @@ package otellogs
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -488,4 +489,42 @@ func TestPreStart_NoAnnotations_UnsupportedFieldSkipped(t *testing.T) {
 	require.Contains(t, attrMap, "foo")
 	assert.Equal(t, attribute.StringValue("hello"), attrMap["foo"])
 	assert.NotContains(t, attrMap, "v6")
+}
+
+func TestFlushOnClose(t *testing.T) {
+	// The batch is neither full nor due when the gadget stops
+	exporter := &mockExporter{}
+	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(
+		sdklog.NewBatchProcessor(exporter, sdklog.WithExportInterval(time.Hour)),
+	))
+	t.Cleanup(func() {
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+
+	ds, err := datasource.New(datasource.TypeSingle, "test-ds")
+	require.NoError(t, err)
+	fooField, err := ds.AddField("foo", api.Kind_String)
+	require.NoError(t, err)
+
+	gadgetCtx := &gadgetcontext.MockGadgetContext{
+		Ctx: context.Background(),
+		DataSources: map[string]datasource.DataSource{
+			"test-ds": ds,
+		},
+	}
+
+	op := &otelLogsOperator{providers: map[string]*sdklog.LoggerProvider{"batch": provider}}
+	opInst, err := op.InstantiateDataOperator(gadgetCtx, api.ParamValues{ParamOtelLogsExporter: "batch"})
+	require.NoError(t, err)
+	inst := opInst.(*otelLogsOperatorInstance)
+	require.NoError(t, inst.PreStart(gadgetCtx))
+
+	packet, err := ds.NewPacketSingle()
+	require.NoError(t, err)
+	require.NoError(t, fooField.PutString(packet, "hello"))
+	require.NoError(t, ds.EmitAndRelease(packet))
+	require.Empty(t, exporter.records)
+
+	require.NoError(t, inst.Close(gadgetCtx))
+	require.Len(t, exporter.records, 1)
 }

@@ -16,6 +16,7 @@ package otellogs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -57,6 +58,9 @@ const (
 	CompressionGZIP = "gzip"
 
 	TagGroupOtelLogs = "group:OpenTelemetry Logs"
+
+	// flushTimeout limits how long stopping a gadget can wait for the exporter
+	flushTimeout = 5 * time.Second
 )
 
 var supportedExporters = []string{ExporterOTLPGRPC}
@@ -154,6 +158,7 @@ func (o *otelLogsOperator) InstantiateDataOperator(gadgetCtx operators.GadgetCon
 		o:        o,
 		mappings: mappings,
 		loggers:  make(map[datasource.DataSource]otellog.Logger),
+		used:     make(map[string]*sdklog.LoggerProvider),
 	}
 	err = inst.init(gadgetCtx)
 	if err != nil {
@@ -170,6 +175,9 @@ type otelLogsOperatorInstance struct {
 	o        *otelLogsOperator
 	mappings map[string]string
 	loggers  map[datasource.DataSource]otellog.Logger
+
+	// used holds the providers this instance sends logs to, by exporter name
+	used map[string]*sdklog.LoggerProvider
 }
 
 func (o *otelLogsOperatorInstance) init(gadgetCtx operators.GadgetContext) error {
@@ -197,6 +205,7 @@ func (o *otelLogsOperatorInstance) init(gadgetCtx operators.GadgetContext) error
 
 		gadgetCtx.Logger().Debugf("logging %q to exporter %q", ds.Name(), exporterName)
 		o.loggers[ds] = exporter.Logger(loggerName)
+		o.used[exporterName] = exporter
 	}
 	return nil
 }
@@ -404,7 +413,18 @@ func (o *otelLogsOperatorInstance) Stop(gadgetCtx operators.GadgetContext) error
 }
 
 func (o *otelLogsOperatorInstance) Close(gadgetCtx operators.GadgetContext) error {
-	return nil
+	// The providers export in batches and outlive the gadget. Flush them, as the
+	// process could exit before the next batch is sent.
+	ctx, cancel := context.WithTimeout(context.Background(), flushTimeout)
+	defer cancel()
+
+	var errs []error
+	for name, provider := range o.used {
+		if err := provider.ForceFlush(ctx); err != nil {
+			errs = append(errs, fmt.Errorf("flushing log exporter %q: %w", name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 var Operator = &otelLogsOperator{}
