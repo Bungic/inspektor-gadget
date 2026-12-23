@@ -24,6 +24,7 @@ package combiner
 import (
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -174,6 +175,7 @@ type combinerOperatorInstance struct {
 	configs map[datasource.DataSource]*combinerConfig
 
 	done chan struct{}
+	wg   sync.WaitGroup
 }
 
 func (o *combinerOperatorInstance) Name() string {
@@ -188,6 +190,7 @@ func (o *combinerOperatorInstance) forwardData(
 	gadgetCtx operators.GadgetContext,
 	config *combinerConfig,
 	combinedDs datasource.DataSource,
+	done <-chan struct{},
 ) {
 	combinedPacket, err := combinedDs.NewPacketArray()
 	if err != nil {
@@ -238,18 +241,38 @@ func (o *combinerOperatorInstance) forwardData(
 		return nil
 	}
 
+	appendPacket := func(inPacket datasource.PacketArray) {
+		targetCount++
+
+		// TODO: Support Append multiple packets at once?
+		for i := 0; i < inPacket.Len(); i++ {
+			combinedPacket.Append(inPacket.Get(i))
+		}
+	}
+
 	for {
 		select {
-		case <-o.done:
+		case <-done:
 			gadgetCtx.Logger().Debugf("combiner: done with %q", combinedDs.Name())
+
+			// All targets have returned, so everything they sent is already in
+			// the buffer. Emit what wasn't emitted yet instead of losing it.
+			for len(config.packetBuf) > 0 {
+				appendPacket(<-config.packetBuf)
+			}
+			if targetCount == 0 {
+				return
+			}
+			if config.interval == 0 && targetCount < o.targets {
+				gadgetCtx.Logger().Warnf("Data is incomplete: only received data from %d/%d targets",
+					targetCount, o.targets)
+			}
+			if err := emitAndAllocate(); err != nil {
+				gadgetCtx.Logger().Errorf("Failed emitting and allocating combined data: %s", err)
+			}
 			return
 		case inPacket := <-config.packetBuf:
-			targetCount++
-
-			// TODO: Support Append multiple packets at once?
-			for i := 0; i < inPacket.Len(); i++ {
-				combinedPacket.Append(inPacket.Get(i))
-			}
+			appendPacket(inPacket)
 
 			// For data sources that don't have an interval, we wait for data
 			// from all targets before emitting the combined data.
@@ -281,10 +304,15 @@ func (o *combinerOperatorInstance) forwardData(
 }
 
 func (o *combinerOperatorInstance) PreStart(gadgetCtx operators.GadgetContext) error {
-	o.done = make(chan struct{})
+	done := make(chan struct{})
+	o.done = done
 
 	for ds, config := range o.configs {
-		go o.forwardData(gadgetCtx, config, config.combinedDs)
+		o.wg.Add(1)
+		go func() {
+			defer o.wg.Done()
+			o.forwardData(gadgetCtx, config, config.combinedDs, done)
+		}()
 
 		gadgetCtx.Logger().Debugf("combiner: subscribing to %q", ds.Name())
 
@@ -317,6 +345,8 @@ func (o *combinerOperatorInstance) Stop(gadgetCtx operators.GadgetContext) error
 		close(o.done)
 		o.done = nil
 	}
+	// Wait until the remaining data is emitted
+	o.wg.Wait()
 	// TODO: Don't close the buffers here. We need to find a way to synchronize
 	// the closing of the buffers with the data source still emitting data.
 	// if o.pktBuffers != nil {
